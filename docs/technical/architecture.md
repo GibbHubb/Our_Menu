@@ -49,6 +49,10 @@ schema of a Supabase project shared with other apps (see `data-model.md`).
 `recipes/embed` and `recipes/search` use Gemini embeddings (`src/lib/embeddings.ts`: `gemini-embedding-001` at 1536
 dimensions to fit `recipe_embeddings.embedding vector(1536)`, `GEMINI_API_KEY`). OM68 removed the OpenAI SDK and key.
 The semantic search bar is still hidden by the `ai-status` flag, which checks `GEMINI_API_KEY` (OM73; OM72 makes it per-feature).
+An edit that changes a recipe's title, ingredients or method drops its vector (OM75), then the browser fires
+`POST /api/recipes/[id]/embed` (OM76, `src/lib/reembed.ts`) to re-embed that one recipe as the caller: household members
+only, `search` flag on, per-user rate limit, skipped when a vector exists. The extract route does the same via `after()`.
+If it fails, the admin Sync (`recipes/embed`) still backfills it.
 
 ## Key flows
 

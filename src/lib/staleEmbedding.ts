@@ -88,3 +88,28 @@ export async function saveThenDropStale<T extends EmbeddedFields & { id: string 
     persisted.current = updated;
     return changed ? drop(updated.id) : "kept";
 }
+
+/**
+ * OM76 — wrap a `drop` so a successful one also asks for a fresh vector straight away.
+ *
+ * `reembed` fires only when the drop did not fail (`deleted`, or `none`: no vector yet), and is not
+ * awaited, so a save never waits on Gemini. Pass `enabled` false (search flag off or not known yet) to
+ * skip it. A failed drop leaves the old vector in place, so nothing is re-embedded.
+ */
+export function dropThenReembed(
+    drop: (recipeId: string) => Promise<DropResult>,
+    reembed: (recipeId: string) => void,
+    enabled: boolean,
+): (recipeId: string) => Promise<DropResult> {
+    return async (recipeId) => {
+        const result = await drop(recipeId);
+        if (enabled && result !== "failed") {
+            try {
+                reembed(recipeId);
+            } catch (e) {
+                console.warn("OM76: could not request a re-embed:", e);
+            }
+        }
+        return result;
+    };
+}

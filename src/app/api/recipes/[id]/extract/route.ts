@@ -13,14 +13,15 @@
  *   500 { ok: false, error: "<message>" }
  */
 
-import { NextResponse } from "next/server";
-import { createRequestClient } from "@/lib/supabaseServer";
+import { NextResponse, after } from "next/server";
+import { createRequestClient, getRequestUser } from "@/lib/supabaseServer";
 import {
     extractJsonLdOnly,
     ingredientsToShoppingList,
     instructionsToText,
 } from "@/lib/recipeExtractor";
 import { dropStaleEmbedding } from "@/lib/staleEmbedding";  // OM75
+import { reembedRecipe } from "@/lib/reembed";  // OM76
 
 export const runtime = "nodejs"; // we need fetch + JSON parsing on the server, not edge
 
@@ -149,7 +150,18 @@ export async function POST(
     // OM75 — new ingredients/method: drop the old vector (as the caller, under RLS) so the next
     // Sync re-embeds the recipe from the text it has now.
     if (updates.ingredients !== undefined || updates.instructions !== undefined) {
-        await dropStaleEmbedding(supabase, id);
+        const dropped = await dropStaleEmbedding(supabase, id);
+        // OM76 — then re-embed it from the new text, after the response is sent (never delays it).
+        // Same guards as POST /api/recipes/[id]/embed (search flag, rate limit, household member);
+        // a failure leaves the recipe vector-less until the next Sync.
+        if (dropped !== "failed") {
+            after(async () => {
+                const user = await getRequestUser(req);
+                if (!user) return;
+                const { status, body } = await reembedRecipe(supabase, user.id, id);
+                if (status !== 200) console.warn(`OM76: extract re-embed of ${id} answered ${status}:`, body.error);
+            });
+        }
     }
 
     return NextResponse.json({

@@ -21,7 +21,8 @@ import { DIETS, DIET_LABEL, dietMatches, type Diet } from "@/lib/diet";  // OM30
 import { useAiFeature } from "@/lib/useAiFeature";  // OM35(c), OM72
 import { readJsonSafe, errorText } from "@/lib/readJsonSafe";  // OM74
 import { embedSyncSummary, type EmbedSyncResult } from "@/lib/embedSync";  // OM72
-import { saveThenDropStale, dropStaleEmbedding } from "@/lib/staleEmbedding";  // OM75
+import { saveThenDropStale, dropStaleEmbedding, dropThenReembed } from "@/lib/staleEmbedding";  // OM75, OM76
+import { requestReembed } from "@/lib/reembedClient";  // OM76
 import { useAuth } from "@/lib/AuthContext";
 import { useToast } from "./Toast";  // OM59
 
@@ -340,7 +341,11 @@ function MenuContent() {
         // OM75 — `recipes` changes only after a successful save, so it is the stored version. The vector
         // is dropped only after the update succeeds, and only if title/ingredients/method changed.
         const persisted = { current: recipes.find((r) => r.id === updated.id) };
-        await saveThenDropStale(persisted, updated, () => saveRecipeRow(updated), (rid) => dropStaleEmbedding(supabase, rid));
+        // OM76 — once the stale vector is dropped, ask for a fresh one (fire and forget, search flag on).
+        await saveThenDropStale(
+            persisted, updated, () => saveRecipeRow(updated),
+            dropThenReembed((rid) => dropStaleEmbedding(supabase, rid), requestReembed, searchOn === true),
+        );
     };
 
     const saveRecipeRow = async (updated: Recipe) => {

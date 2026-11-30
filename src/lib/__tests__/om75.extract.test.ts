@@ -1,11 +1,14 @@
 // OM75 — POST /api/recipes/[id]/extract drops the recipe's stale vector after it writes new
 // ingredients or method, and only then. Supabase and the extractor are mocked: no network.
+// OM76 — and then schedules a re-embed with after() (run after the response), only when the drop did not fail.
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { rejectWrong } from './control';
 
 const log: string[] = [];
 let stored: Record<string, unknown> = {};
 let updateError: { message: string } | null = null;
+let dropError: { message: string } | null = null;
+const pending: (() => Promise<void>)[] = [];
 
 function client() {
     return {
@@ -15,8 +18,10 @@ function client() {
                     delete: () => ({
                         eq: (_c: string, id: string) => ({
                             select: async () => {
-                                log.push(`drop:${id}`);
-                                return { data: [{ recipe_id: id }], error: null };
+                                log.push(dropError ? `drop-failed:${id}` : `drop:${id}`);
+                                return dropError
+                                    ? { data: null, error: dropError }
+                                    : { data: [{ recipe_id: id }], error: null };
                             },
                         }),
                     }),
@@ -41,7 +46,21 @@ function client() {
     };
 }
 
-vi.mock('@/lib/supabaseServer', () => ({ createRequestClient: () => client() }));
+vi.mock('@/lib/supabaseServer', () => ({
+    createRequestClient: () => client(),
+    getRequestUser: async () => ({ id: 'user-1' }),
+}));
+vi.mock('next/server', async (orig) => ({
+    ...(await orig<typeof import('next/server')>()),
+    after: (fn: () => Promise<void>) => { pending.push(fn); },
+}));
+vi.mock('@/lib/reembed', () => ({
+    reembedRecipe: async (_s: unknown, uid: string, id: string) => {
+        log.push(`reembed:${uid}:${id}`);
+        return { status: 200, body: { embedded: true } };
+    },
+}));
+const runAfter = async () => { for (const fn of pending.splice(0)) await fn(); };
 vi.mock('@/lib/recipeExtractor', () => ({
     extractJsonLdOnly: async () => ({
         ingredients: ['pasta', 'basil'],
@@ -67,7 +86,10 @@ const call = (body?: unknown) =>
 
 beforeEach(() => {
     log.length = 0;
+    pending.length = 0;
+    vi.restoreAllMocks();
     updateError = null;
+    dropError = null;
     stored = { id: 'r1', title: 'Pasta', link: 'https://x', ingredients: '', instructions: '', shopping_list: '', servings: 2 };
 });
 
@@ -78,10 +100,28 @@ describe('OM75 extract route', () => {
         expect(log).toEqual(['updated', 'drop:r1']);
     });
 
+    it('OM76: after the response, the re-embed runs as the caller, after the drop', async () => {
+        const res = await call();
+        expect(res.status).toBe(200);
+        expect(log).toEqual(['updated', 'drop:r1']); // not yet: after() runs once the response is sent
+        expect(pending).toHaveLength(1);
+        await runAfter();
+        expect(log).toEqual(['updated', 'drop:r1', 'reembed:user-1:r1']);
+    });
+
+    it('OM76: a failed drop schedules no re-embed', async () => {
+        vi.spyOn(console, 'error').mockImplementation(() => {});
+        dropError = { message: 'boom' };
+        await call();
+        await runAfter();
+        expect(log).toEqual(['updated', 'drop-failed:r1']);
+    });
+
     it('a failed update never drops the vector', async () => {
         updateError = { message: 'rls' };
         const res = await call();
         expect(res.status).toBe(500);
+        await runAfter();
         expect(log).toEqual(['update-failed']);
     });
 
@@ -89,6 +129,7 @@ describe('OM75 extract route', () => {
         stored = { ...stored, ingredients: 'x', instructions: 'y', shopping_list: 'z' };
         const res = await call();
         expect(res.status).toBe(200);
+        await runAfter();
         expect(log).toEqual([]);
     });
 

@@ -3,7 +3,9 @@
 import React, { useEffect, useRef, useState, use } from "react";
 import { supabase } from "@/lib/supabaseClient";
 import { apiFetch } from "@/lib/apiFetch";
-import { saveThenDropStale, dropStaleEmbedding } from "@/lib/staleEmbedding";  // OM75
+import { saveThenDropStale, dropStaleEmbedding, dropThenReembed } from "@/lib/staleEmbedding";  // OM75, OM76
+import { requestReembed } from "@/lib/reembedClient";  // OM76
+import { useAiFeature } from "@/lib/useAiFeature";  // OM76
 import { Recipe } from "@/lib/types";
 import { CATEGORIES } from "@/lib/constants";
 import { ArrowLeft, ExternalLink, ClipboardList, StickyNote, Pencil, Sparkles, Loader2, AlertTriangle, AlertCircle, X, ChefHat } from "lucide-react";
@@ -37,6 +39,8 @@ function RecipeDetail({ id }: { id: string }) {
     const [recipe, setRecipe] = useState<Recipe | null>(null);
     // OM75 — the last version known to be in the database (moves only on a successful save).
     const persistedRef = useRef<Recipe | null>(null);
+    // OM76 — embeddings follow the search flag; re-embed after an edit only while search is on.
+    const searchOn = useAiFeature("search");
     const [loading, setLoading] = useState(true);
     // OM59 — was two browser alert boxes: "Failed to save! Error: ${error.message}…
     // Tip: Run 'repair_database.sql'" (now supabase/legacy/, never run it) and a permission-denied variant with the
@@ -121,7 +125,11 @@ function RecipeDetail({ id }: { id: string }) {
         // `recipe` already holds the edit, and the retry would see "no change" and keep the stale vector.
         // saveThenDropStale drops the vector only after the update succeeds, and only if the title,
         // ingredients or method changed (a notes-only save leaves it alone).
-        await saveThenDropStale(persistedRef, updated, () => saveRecipeRow(updated), (rid) => dropStaleEmbedding(supabase, rid));
+        // OM76 — once the stale vector is dropped, ask for a fresh one (fire and forget, search flag on).
+        await saveThenDropStale(
+            persistedRef, updated, () => saveRecipeRow(updated),
+            dropThenReembed((rid) => dropStaleEmbedding(supabase, rid), requestReembed, searchOn === true),
+        );
     };
 
     const saveRecipeRow = async (updated: Recipe) => {
