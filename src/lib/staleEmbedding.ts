@@ -92,9 +92,14 @@ export async function saveThenDropStale<T extends EmbeddedFields & { id: string 
 /**
  * OM76 — wrap a `drop` so a successful one also asks for a fresh vector straight away.
  *
- * `reembed` fires only when the drop did not fail (`deleted`, or `none`: no vector yet), and is not
- * awaited, so a save never waits on Gemini. Pass `enabled` false (search flag off or not known yet) to
- * skip it. A failed drop leaves the old vector in place, so nothing is re-embedded.
+ * `reembed` fires only when the drop did not fail, and is not awaited, so a save never waits on Gemini.
+ * Pass `enabled` false (search flag off or not known yet) to skip it. A failed drop leaves the old vector
+ * in place, so nothing is re-embedded.
+ *
+ * It fires on `none` as well as `deleted` (OM76 review, decided): `none` is what a recipe that never had
+ * a vector reports (added since the last Sync, or a vector a racing re-embed undid), and skipping it would
+ * leave exactly those recipes out of search after an edit. It opens nothing new: anyone who can get a
+ * `none` can POST the route directly, and the route does its own membership, skip and rate-limit checks.
  */
 export function dropThenReembed(
     drop: (recipeId: string) => Promise<DropResult>,

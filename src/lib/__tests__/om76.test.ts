@@ -10,27 +10,43 @@ import { dropThenReembed, saveThenDropStale, type DropResult } from '@/lib/stale
 // ── Supabase fake ────────────────────────────────────────────────────────────
 type Row = { id: string; title: string; ingredients: string; instructions: string; household_id: string | null };
 let recipe: Row | null;
-let hasVector: boolean;
+/** The recipe_embeddings row for r1, or null. */
+let stored: { recipe_id: string; embedded_at: string; embedding?: number[] } | null;
 let myHouseholds: Set<string>;
 let upsertError: { message: string } | null;
-const upserts: { recipe_id: string; embedding: number[] }[] = [];
+const upserts: { recipe_id: string; embedding: number[]; embedded_at: string }[] = [];
 const rpcCalls: unknown[] = [];
+/** Recipe reads so far, and a hook that runs before each one (simulates a save landing mid-call). */
+let recipeReads = 0;
+let beforeRecipeRead: (n: number) => void = () => {};
 
 function fakeClient() {
     return {
         from: (table: string) => ({
             select: () => ({
                 eq: () => ({
-                    maybeSingle: async () =>
-                        table === 'recipes'
-                            ? { data: recipe, error: null }
-                            : { data: hasVector ? { recipe_id: recipe?.id } : null, error: null },
+                    maybeSingle: async () => {
+                        if (table === 'recipes') {
+                            beforeRecipeRead(++recipeReads);
+                            return { data: recipe, error: null };
+                        }
+                        return { data: stored ? { recipe_id: stored.recipe_id } : null, error: null };
+                    },
                 }),
             }),
-            upsert: async (values: { recipe_id: string; embedding: number[] }) => {
+            upsert: async (values: { recipe_id: string; embedding: number[]; embedded_at: string }) => {
                 upserts.push(values);
+                if (!upsertError) stored = { ...values };
                 return { error: upsertError };
             },
+            delete: () => ({
+                eq: (_c: 'recipe_id', id: string) => ({
+                    eq: async (_c2: 'embedded_at', at: string) => {
+                        if (stored && stored.recipe_id === id && stored.embedded_at === at) stored = null;
+                        return { error: null };
+                    },
+                }),
+            }),
         }),
         rpc: async (fn: string, args: { hid: string }) => {
             rpcCalls.push({ fn, args });
@@ -58,7 +74,9 @@ beforeEach(() => {
     // A fresh user id per test: the route's rate limiter is module state.
     user = { id: `user-${++n}` };
     recipe = { id: 'r1', title: 'Pasta', ingredients: 'pasta\nbasil', instructions: 'Boil.', household_id: 'h-mine' };
-    hasVector = false;
+    stored = null;
+    recipeReads = 0;
+    beforeRecipeRead = () => {};
     myHouseholds = new Set(['h-mine']);
     upsertError = null;
     upserts.length = 0;
@@ -130,7 +148,7 @@ describe('OM76 POST /api/recipes/[id]/embed', () => {
     });
 
     it('skips a recipe that already has a vector: no Gemini call', async () => {
-        hasVector = true;
+        stored = { recipe_id: 'r1', embedded_at: '2026-11-01T00:00:00.000Z' };
         const res = await call();
         expect(res.status).toBe(200);
         expect(await res.json()).toEqual({ embedded: false, reason: 'already embedded' });
@@ -139,14 +157,19 @@ describe('OM76 POST /api/recipes/[id]/embed', () => {
     });
 
     it(`rate-limits one user after ${REEMBED_PER_MINUTE} calls a minute: 429, no further Gemini call`, async () => {
-        for (let i = 0; i < REEMBED_PER_MINUTE; i++) expect((await call()).status).toBe(200);
+        // Each round deletes the vector first: the DELETE + POST loop 025's delete policy allows.
+        for (let i = 0; i < REEMBED_PER_MINUTE; i++) {
+            stored = null;
+            expect(await (await call()).json()).toEqual({ embedded: true });
+        }
         expect(gemini).toHaveBeenCalledTimes(REEMBED_PER_MINUTE);
+        stored = null;
         const res = await call();
         expect(res.status).toBe(429);
         expect(gemini).toHaveBeenCalledTimes(REEMBED_PER_MINUTE);
         // Another user is not affected.
         user = { id: `user-${++n}` };
-        expect((await call()).status).toBe(200);
+        expect(await (await call()).json()).toEqual({ embedded: true });
     });
 
     it('search switched off (AI_DISABLE=search): 503, no Gemini call', async () => {
@@ -176,6 +199,59 @@ describe('OM76 POST /api/recipes/[id]/embed', () => {
         vi.spyOn(console, 'error').mockImplementation(() => {});
         globalThis.fetch = vi.fn(async () => new Response('{}', { status: 429 })) as unknown as typeof fetch;
         expect((await call()).status).toBe(503);
+    });
+
+    it('403s, 404s and already-embedded skips do not use rate-limit slots', async () => {
+        recipe = { ...recipe!, household_id: 'h-someone-else' };
+        for (let i = 0; i < REEMBED_PER_MINUTE + 2; i++) expect((await call()).status).toBe(403);
+        recipe = { ...recipe!, household_id: 'h-mine' };
+        stored = { recipe_id: 'r1', embedded_at: '2026-11-01T00:00:00.000Z' };
+        for (let i = 0; i < REEMBED_PER_MINUTE + 2; i++) expect((await call()).status).toBe(200);
+        stored = null;
+        expect(await (await call()).json()).toEqual({ embedded: true });
+    });
+
+    it('race: the text changes while Gemini runs (before the write) - nothing is written', async () => {
+        // Read 1 is the initial read; read 2 is check a, after Gemini. Save 2 lands in between.
+        beforeRecipeRead = (n) => { if (n === 2) recipe = { ...recipe!, ingredients: 'rice' }; };
+        const res = await call();
+        expect(await res.json()).toEqual({ embedded: false, reason: 'changed' });
+        expect(gemini).toHaveBeenCalledTimes(1);
+        expect(upserts).toEqual([]);
+        expect(stored).toBeNull();
+    });
+
+    it('race: the text changes between the check and the write - the stale vector is removed again', async () => {
+        // Read 3 is check b, after the upsert: save 2 landed between check a and the upsert, so its drop
+        // found no row. This call must take its own (old-text) vector back out.
+        beforeRecipeRead = (n) => { if (n === 3) recipe = { ...recipe!, ingredients: 'rice' }; };
+        const res = await call();
+        expect(await res.json()).toEqual({ embedded: false, reason: 'changed' });
+        expect(upserts).toHaveLength(1);
+        expect(stored).toBeNull();
+        // Save 2's own re-embed now finds no vector and embeds the new text.
+        beforeRecipeRead = () => {};
+        user = { id: `user-${++n}` };
+        expect(await (await call()).json()).toEqual({ embedded: true });
+        const sent = JSON.parse(String((gemini.mock.calls[1] as unknown as [string, RequestInit])[1].body));
+        expect(sent.content.parts[0].text).toBe('Pasta\nrice\nBoil.');
+    });
+
+    it('race: the undo never removes a newer vector another call wrote', async () => {
+        const newer = { recipe_id: 'r1', embedded_at: '2099-01-01T00:00:00.000Z' };
+        beforeRecipeRead = (n) => {
+            if (n === 3) { recipe = { ...recipe!, ingredients: 'rice' }; stored = { ...newer }; }
+        };
+        await call();
+        expect(stored).toEqual(newer);
+    });
+
+    it('CONTROL: an interleaved save is not left with a vector of its old text', async () => {
+        // Goes red under OM54_INVERT_CONTROLS=1. The known-wrong answer is the first OM76 commit's
+        // behaviour: the old-text vector stays stored after save 2 changed the text.
+        beforeRecipeRead = (n) => { if (n === 3) recipe = { ...recipe!, ingredients: 'rice' }; };
+        await call();
+        rejectWrong(stored !== null, true);
     });
 
     it('CONTROL: a stranger is not allowed to spend a Gemini call', async () => {

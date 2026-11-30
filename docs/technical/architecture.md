@@ -51,8 +51,11 @@ dimensions to fit `recipe_embeddings.embedding vector(1536)`, `GEMINI_API_KEY`).
 The semantic search bar is still hidden by the `ai-status` flag, which checks `GEMINI_API_KEY` (OM73; OM72 makes it per-feature).
 An edit that changes a recipe's title, ingredients or method drops its vector (OM75), then the browser fires
 `POST /api/recipes/[id]/embed` (OM76, `src/lib/reembed.ts`) to re-embed that one recipe as the caller: household members
-only, `search` flag on, per-user rate limit, skipped when a vector exists. The extract route does the same via `after()`.
-If it fails, the admin Sync (`recipes/embed`) still backfills it.
+only, `search` flag on, skipped when a vector exists, then a per-user rate limit (10/min, 100/day). The extract route does
+the same via `after()`. If it fails, the admin Sync (`recipes/embed`) still backfills it. The rate limit is in memory (per
+warm instance, reset on a cold start), and a member may delete their own vector via PostgREST (025), so it is not a durable
+Gemini cap; a durable per-recipe cooldown needs a migration (no `recipes.updated_at` exists). The key is free tier, so the
+worst case is Gemini 429s, not a bill. A re-read before and after the write keeps a racing save from leaving an old-text vector.
 
 ## Key flows
 
