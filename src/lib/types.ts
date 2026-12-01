@@ -36,6 +36,10 @@ export interface Recipe {
     // OM14 Phase B — owning household; stamped by a DB trigger, never by the
     // client. Null for anonymous/API-route rows, which stay visible to all.
     household_id?: string | null;
+    // OM77 (migration 029) — both kept by a DB trigger, never by the client. updated_at moves only when
+    // title/ingredients/instructions change; last_embedded_at is the version last embedded.
+    updated_at?: string;
+    last_embedded_at?: string | null;
 }
 
 // OM9 — Collection re-export for convenience

@@ -24,6 +24,8 @@ import { dropStaleEmbedding } from "@/lib/staleEmbedding";  // OM75
 import { reembedRecipe } from "@/lib/reembed";  // OM76
 
 export const runtime = "nodejs"; // we need fetch + JSON parsing on the server, not edge
+// OM77 (3) — room for the page fetch plus the after() re-embed (OM76), same as the other AI routes.
+export const maxDuration = 60;
 
 export async function POST(
     req: Request,

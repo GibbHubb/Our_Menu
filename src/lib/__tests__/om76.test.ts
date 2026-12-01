@@ -6,9 +6,13 @@ import { rejectWrong } from './control';
 import { EMBEDDING_DIMENSIONS } from '@/lib/embeddings';
 import { RateLimiter, REEMBED_PER_MINUTE } from '@/lib/reembed';
 import { dropThenReembed, saveThenDropStale, type DropResult } from '@/lib/staleEmbedding';
+import { stampUpdate, version } from './stampFake';
 
 // ── Supabase fake ────────────────────────────────────────────────────────────
-type Row = { id: string; title: string; ingredients: string; instructions: string; household_id: string | null };
+type Row = {
+    id: string; title: string; ingredients: string; instructions: string; household_id: string | null;
+    updated_at: string; last_embedded_at: string | null;  // OM77, migration 029
+};
 let recipe: Row | null;
 /** The recipe_embeddings row for r1, or null. */
 let stored: { recipe_id: string; embedded_at: string; embedding?: number[] } | null;
@@ -34,6 +38,8 @@ function fakeClient() {
                     },
                 }),
             }),
+            // OM77: the per-version claim (stampEmbedded), with migration 029's trigger rule.
+            update: (values: Record<string, unknown>) => stampUpdate((id) => (recipe?.id === id ? recipe : null), values),
             upsert: async (values: { recipe_id: string; embedding: number[]; embedded_at: string }) => {
                 upserts.push(values);
                 if (!upsertError) stored = { ...values };
@@ -73,7 +79,10 @@ let n = 0;
 beforeEach(() => {
     // A fresh user id per test: the route's rate limiter is module state.
     user = { id: `user-${++n}` };
-    recipe = { id: 'r1', title: 'Pasta', ingredients: 'pasta\nbasil', instructions: 'Boil.', household_id: 'h-mine' };
+    recipe = {
+        id: 'r1', title: 'Pasta', ingredients: 'pasta\nbasil', instructions: 'Boil.', household_id: 'h-mine',
+        updated_at: version(1), last_embedded_at: null,
+    };
     stored = null;
     recipeReads = 0;
     beforeRecipeRead = () => {};
@@ -157,17 +166,20 @@ describe('OM76 POST /api/recipes/[id]/embed', () => {
     });
 
     it(`rate-limits one user after ${REEMBED_PER_MINUTE} calls a minute: 429, no further Gemini call`, async () => {
-        // Each round deletes the vector first: the DELETE + POST loop 025's delete policy allows.
+        // Each round is an edit (new text, new updated_at, vector dropped), so OM77's per-version claim
+        // allows it and only the limiter is under test. (A DELETE + POST loop with no edit: om77.test.ts.)
+        let k = 10;
+        const edit = () => { recipe = { ...recipe!, title: `Pasta ${k}`, updated_at: version(k++) }; stored = null; };
         for (let i = 0; i < REEMBED_PER_MINUTE; i++) {
-            stored = null;
+            edit();
             expect(await (await call()).json()).toEqual({ embedded: true });
         }
         expect(gemini).toHaveBeenCalledTimes(REEMBED_PER_MINUTE);
-        stored = null;
+        edit();
         const res = await call();
         expect(res.status).toBe(429);
         expect(gemini).toHaveBeenCalledTimes(REEMBED_PER_MINUTE);
-        // Another user is not affected.
+        // Another user is not affected (the 429 did not claim the version).
         user = { id: `user-${++n}` };
         expect(await (await call()).json()).toEqual({ embedded: true });
     });
@@ -213,7 +225,7 @@ describe('OM76 POST /api/recipes/[id]/embed', () => {
 
     it('race: the text changes while Gemini runs (before the write) - nothing is written', async () => {
         // Read 1 is the initial read; read 2 is check a, after Gemini. Save 2 lands in between.
-        beforeRecipeRead = (n) => { if (n === 2) recipe = { ...recipe!, ingredients: 'rice' }; };
+        beforeRecipeRead = (n) => { if (n === 2) recipe = { ...recipe!, ingredients: 'rice', updated_at: version(9) }; };
         const res = await call();
         expect(await res.json()).toEqual({ embedded: false, reason: 'changed' });
         expect(gemini).toHaveBeenCalledTimes(1);
@@ -224,7 +236,7 @@ describe('OM76 POST /api/recipes/[id]/embed', () => {
     it('race: the text changes between the check and the write - the stale vector is removed again', async () => {
         // Read 3 is check b, after the upsert: save 2 landed between check a and the upsert, so its drop
         // found no row. This call must take its own (old-text) vector back out.
-        beforeRecipeRead = (n) => { if (n === 3) recipe = { ...recipe!, ingredients: 'rice' }; };
+        beforeRecipeRead = (n) => { if (n === 3) recipe = { ...recipe!, ingredients: 'rice', updated_at: version(9) }; };
         const res = await call();
         expect(await res.json()).toEqual({ embedded: false, reason: 'changed' });
         expect(upserts).toHaveLength(1);
@@ -240,7 +252,7 @@ describe('OM76 POST /api/recipes/[id]/embed', () => {
     it('race: the undo never removes a newer vector another call wrote', async () => {
         const newer = { recipe_id: 'r1', embedded_at: '2099-01-01T00:00:00.000Z' };
         beforeRecipeRead = (n) => {
-            if (n === 3) { recipe = { ...recipe!, ingredients: 'rice' }; stored = { ...newer }; }
+            if (n === 3) { recipe = { ...recipe!, ingredients: 'rice', updated_at: version(9) }; stored = { ...newer }; }
         };
         await call();
         expect(stored).toEqual(newer);
@@ -249,7 +261,7 @@ describe('OM76 POST /api/recipes/[id]/embed', () => {
     it('CONTROL: an interleaved save is not left with a vector of its old text', async () => {
         // Goes red under OM54_INVERT_CONTROLS=1. The known-wrong answer is the first OM76 commit's
         // behaviour: the old-text vector stays stored after save 2 changed the text.
-        beforeRecipeRead = (n) => { if (n === 3) recipe = { ...recipe!, ingredients: 'rice' }; };
+        beforeRecipeRead = (n) => { if (n === 3) recipe = { ...recipe!, ingredients: 'rice', updated_at: version(9) }; };
         await call();
         rejectWrong(stored !== null, true);
     });

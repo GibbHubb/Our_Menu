@@ -22,11 +22,18 @@
 //   household_id NULL or membership, so it would fail, burn a Gemini call on every press and keep
 //   `remaining` above 0 forever. Those count as skipped.
 // - Both selects page past PostgREST's 1000-row default.
+//
+// OM77 — after each successful upsert, stamp `recipes.last_embedded_at` with the version just embedded
+// (`stampEmbedded`, migration 029), so a DELETE + POST /api/recipes/[id]/embed loop afterwards makes no
+// Gemini call until the recipe's text is edited. Household recipes only: a NULL-household recipe fails
+// recipes_update's WITH CHECK, and the per-recipe route refuses those anyway. A stamp failure is logged
+// and does not change the counts (the vector is written; the worst case is one extra per-recipe embed).
 
 import { NextRequest, NextResponse } from 'next/server';
 import { createRequestClient, getRequestUser } from '@/lib/supabaseServer';
 import { EmbeddingsHttpError, embedText, recipeEmbeddingText } from '@/lib/embeddings';
 import { aiFeatureOffError, isAiAdmin } from '@/lib/aiFeatures';
+import { stampEmbedded } from '@/lib/reembed';
 
 export const maxDuration = 60;
 
@@ -43,7 +50,7 @@ const SINCE_SKEW_MS = 5 * 60_000;
 
 type RecipeRow = {
     id: string; title: string | null; ingredients: string | string[] | null; instructions: string | null;
-    household_id: string | null;
+    household_id: string | null; updated_at: string;
 };
 
 type Page<T> = { data: T[] | null; error: { message: string } | null };
@@ -105,7 +112,7 @@ export async function POST(req: NextRequest) {
     const supabase = createRequestClient(req);
     const { data: recipes, error } = await selectAll<RecipeRow>((from, to) => supabase
         .from('recipes')
-        .select('id, title, ingredients, instructions, household_id')
+        .select('id, title, ingredients, instructions, household_id, updated_at')
         .order('id')
         .range(from, to));
     if (error) return NextResponse.json({ error: error.message }, { status: 500 });
@@ -164,8 +171,13 @@ export async function POST(req: NextRequest) {
                     { recipe_id: recipe.id, embedding, embedded_at: new Date().toISOString() },
                     { onConflict: 'recipe_id' },
                 );
-            if (upsertErr) console.error(`recipes/embed upsert failed for ${recipe.id}:`, upsertErr.message);
-            return !upsertErr;
+            if (upsertErr) {
+                console.error(`recipes/embed upsert failed for ${recipe.id}:`, upsertErr.message);
+                return false;
+            }
+            // OM77: remember this version is embedded (logs its own failure; never fails the embed).
+            if (recipe.household_id !== null) await stampEmbedded(supabase, recipe.id, recipe.updated_at);
+            return true;
         }));
         for (const ok of outcomes) {
             if (ok) embedded++;

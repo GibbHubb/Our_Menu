@@ -35,7 +35,15 @@ function chain(table: string) {
         single: () => Promise.resolve(result()),
         update: (values: unknown) => {
             updates.push({ table, values });
-            return { eq: () => Promise.resolve({ error: null }) };
+            // `.eq()` awaits to { error: null } (nutrition); OM77's stamp chains `.eq().eq().or().select()`.
+            const u: Record<string, unknown> = {
+                eq: () => u,
+                or: () => u,
+                select: () => Promise.resolve({ data: [], error: null }),
+                then: (ok: (v: unknown) => unknown, bad?: (e: unknown) => unknown) =>
+                    Promise.resolve({ error: null }).then(ok, bad),
+            };
+            return u;
         },
         upsert: (values: unknown) => {
             upserts.push({ table, values });

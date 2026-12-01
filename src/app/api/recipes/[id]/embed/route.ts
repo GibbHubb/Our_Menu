@@ -3,10 +3,13 @@
 // Fired (not awaited) by both browser save paths after OM75's `saveThenDropStale` drops the recipe's
 // stale vector, so the edited recipe is back in semantic search a second later without an admin Sync.
 // Signed in only; every other guard (search flag, per-user rate limit, household membership, skip when
-// a vector already exists) lives in `src/lib/reembed.ts`, shared with the extract route.
+// a vector already exists, OM77's per-version claim) lives in `src/lib/reembed.ts`, shared with the
+// extract route.
 //
 //   200 { embedded: true }                               vector written
 //   200 { embedded: false, reason: "already embedded" }  nothing to do, no Gemini call
+//   200 { embedded: false, reason: "unchanged" }         OM77: this text already had its embed (vector
+//                                                        deleted or not); only an edit or a Sync re-opens it
 //   401 not signed in · 403 not a member of the recipe's household · 404 not readable
 //   429 per-user rate limit · 503 search switched off or Gemini busy · 502/500 failure
 // Any failure leaves the recipe vector-less until the next admin Sync (the OM75 behaviour).

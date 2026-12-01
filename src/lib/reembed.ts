@@ -21,18 +21,23 @@
 //    any signed-in user of the shared Supabase project; this route does not). Public recipes of other
 //    households are readable (012) but refused here: 403.
 // 4. A recipe that already has a vector is skipped (no Gemini call).
-// 5. A per-user rate limit, taken last so a 404/403/skip never uses a slot: 429.
+// 5. OM77: a recipe whose `last_embedded_at` equals its `updated_at` already had its embed for this
+//    text: `{ embedded: false, reason: 'unchanged' }`, no Gemini call, whether or not a vector exists.
+// 6. A per-user rate limit, taken after the skips so a 404/403/skip never uses a slot: 429.
+// 7. OM77: claim the version (`stampEmbedded`, a compare-and-set) before Gemini. Losing it is the same
+//    'unchanged' no-op: another call claimed this version, or a newer save will re-embed itself.
 //
-// The real cost bound (OM76 review). The skip in 4 does NOT make every Gemini call need a recipe edit:
-// `recipe_embeddings_delete` (025) lets a household member delete their own recipe's vector straight
-// through PostgREST, so a DELETE + POST loop can force a call each time. What bounds that loop is the
-// rate limit in 5, which lives in memory: per user, per warm instance, reset on a cold start. So the cap
-// is 10 a minute and 100 a day per user per instance, not a durable one. A durable per-recipe cooldown
-// needs a schema change: `recipes` has no `updated_at` column, and `recipe_embeddings.embedded_at` is
-// on the very row the delete removes, so it cannot remember the last embed. That migration is a
-// follow-up. Meanwhile the abuser must be a signed-in household member, the key is free tier (no card,
-// so the worst case is the household's semantic search hitting Gemini's 429 for the day, never a bill),
-// and AI_DISABLE=search switches the route off with a redeploy.
+// The durable cost bound (OM77, migration 029). `recipe_embeddings_delete` (025) lets a household member
+// delete their own recipe's vector, so before OM77 a DELETE + POST loop forced a Gemini call per round,
+// bounded only by the in-memory limiter in 6 (per user, per warm instance, reset on a cold start).
+// Migration 029 adds two columns to `recipes`, where the 025 delete cannot reach them:
+//   updated_at        moves (by trigger, never by a client) only when title/ingredients/instructions change;
+//   last_embedded_at  the updated_at version last claimed. The trigger lets it move only forward, to
+//                     exactly the current updated_at, so a client cannot reset it.
+// So without an edit of the embedded text a recipe gets one Gemini call per version here, across cold
+// starts and deletes. The limiter in 6 stays as the per-user burst cap. A Gemini failure after the claim
+// leaves the recipe vector-less until its next edit or the next admin Sync (Sync ignores the stamp and
+// re-stamps after it embeds).
 //
 // The stale-vector race (OM76 review). Call 1 reads the text and calls Gemini; meanwhile save 2 writes
 // new text and its drop finds no row; call 1 then writes a vector of the OLD text, and save 2's own
@@ -88,8 +93,42 @@ export type ReembedResult = { status: number; body: Record<string, unknown> };
 
 type RecipeRow = {
     id: string; title: string | null; ingredients: string | string[] | null; instructions: string | null;
-    household_id: string | null;
+    household_id: string | null; updated_at: string; last_embedded_at: string | null;
 };
+
+/** A timestamp as PostgREST renders timestamptz; anything else is refused before it reaches a filter. */
+const TIMESTAMP = /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(\.\d+)?([+-]\d{2}(:\d{2})?|Z)$/;
+
+export type StampResult = 'stamped' | 'not stamped' | 'error';
+
+/**
+ * OM77 — record that recipe `recipeId`'s text at version `version` (its `updated_at`) is embedded.
+ *
+ * A compare-and-set through PostgREST, as the caller under RLS (recipes_update, 016): it writes only
+ * while the recipe is still at `version` and its stamp is older, so it answers `stamped` at most once per
+ * version across every caller and instance. Migration 029's trigger also refuses any other value. Never
+ * throws: `error` on a database error or an unusable `version`.
+ */
+export async function stampEmbedded(supabase: SupabaseClient, recipeId: string, version: string): Promise<StampResult> {
+    try {
+        if (!TIMESTAMP.test(version)) return 'error';
+        const { data, error } = await supabase
+            .from('recipes')
+            .update({ last_embedded_at: version })
+            .eq('id', recipeId)
+            .eq('updated_at', version)
+            .or(`last_embedded_at.is.null,last_embedded_at.lt."${version}"`)
+            .select('id');
+        if (error) {
+            console.error(`OM77: could not stamp ${recipeId}:`, error.message);
+            return 'error';
+        }
+        return data && data.length > 0 ? 'stamped' : 'not stamped';
+    } catch (e) {
+        console.error(`OM77: could not stamp ${recipeId}:`, e);
+        return 'error';
+    }
+}
 
 /** Re-embed one recipe as `userId`, through that user's RLS-scoped client. Never throws. */
 export async function reembedRecipe(
@@ -104,7 +143,7 @@ export async function reembedRecipe(
 
         const readRecipe = () => supabase
             .from('recipes')
-            .select('id, title, ingredients, instructions, household_id')
+            .select('id, title, ingredients, instructions, household_id, updated_at, last_embedded_at')
             .eq('id', recipeId)
             .maybeSingle<RecipeRow>();
 
@@ -130,10 +169,19 @@ export async function reembedRecipe(
         if (existingErr) return { status: 500, body: { error: existingErr.message } };
         if (existing) return { status: 200, body: { embedded: false, reason: 'already embedded' } };
 
-        // Last guard before Gemini, so a 404/403/skip never uses a slot.
+        // OM77: this text already had its embed (the stamp never passes updated_at, see migration 029).
+        const unchanged = { status: 200, body: { embedded: false, reason: 'unchanged' } };
+        if (recipe.last_embedded_at !== null && recipe.last_embedded_at === recipe.updated_at) return unchanged;
+
+        // After the skips, so a 404/403/skip never uses a slot.
         if (!limiter.take(userId)) {
             return { status: 429, body: { error: 'Too many re-embeds; the next Sync will catch up.' } };
         }
+
+        // OM77: the durable guard. Claim this version before Gemini; at most one caller ever wins it.
+        const claim = await stampEmbedded(supabase, recipeId, recipe.updated_at);
+        if (claim === 'error') return { status: 500, body: { error: 'Could not record the re-embed.' } };
+        if (claim === 'not stamped') return unchanged;
 
         const text = recipeEmbeddingText(recipe);
         let embedding: number[];
